@@ -17,7 +17,7 @@ use opentelemetry_otlp::WithExportConfig;
 #[cfg(feature = "otel")]
 use opentelemetry_sdk as otel_sdk;
 // TODO: See if we can get rid of the self here + learn what it's for
-use prometheus_exporter::{prometheus::GaugeVec, prometheus::register_gauge_vec};
+use prometheus_exporter::prometheus::{self, GaugeVec, Opts, register_gauge_vec};
 
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
@@ -39,6 +39,25 @@ struct Cli {
 /// Every state `btrfs scrub status` can report, plus "never" for a device with
 /// no scrub on record. All are exported (one is 1, the rest 0).
 const SCRUB_STATUSES: [&str; 5] = ["never", "running", "finished", "aborted", "interrupted"];
+
+/// Counters exported as btrfs_scrub_bytes, with their `type` label.
+const SCRUB_BYTES: [(&str, &str); 2] = [
+    ("data_bytes_scrubbed", "data"),
+    ("tree_bytes_scrubbed", "tree"),
+];
+
+/// Counters exported as btrfs_scrub_errors, with their `type` label. The rest
+/// (extents, no_csum, csum_discards, last_physical) are not errors.
+const SCRUB_ERRORS: [(&str, &str); 8] = [
+    ("read_errors", "read"),
+    ("csum_errors", "csum"),
+    ("verify_errors", "verify"),
+    ("super_errors", "super"),
+    ("malloc_errors", "malloc"),
+    ("uncorrectable_errors", "uncorrectable"),
+    ("unverified_errors", "unverified"),
+    ("corrected_errors", "corrected"),
+];
 
 /// The last (or current) scrub of one device, from `btrfs scrub status -R -d`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -103,7 +122,8 @@ fn parse_btrfs_stats(stats_output: &str) -> HashMap<DeviceStat, f64> {
     device_stats
 }
 
-/// Parse btrfs' `H:MM:SS` durations. Hours are not capped at 24.
+/// Parse btrfs' `H:MM:SS` durations. It never prints days: hours just keep
+/// counting past 24.
 fn parse_scrub_duration(duration: &str) -> Option<f64> {
     let mut seconds = 0.0;
     let mut parts = 0;
@@ -144,7 +164,7 @@ fn parse_scrub_status(scrub_output: &str) -> HashMap<String, ScrubStatus> {
         let value = value.trim();
         match key {
             "Status" => scrub.status = value.to_string(),
-            // ctime() format in local time: the command is run with TZ=UTC
+            // Local time with no zone: fork_btrfs runs btrfs with TZ=UTC
             "Scrub started" | "Scrub resumed" => {
                 match NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y") {
                     Ok(time) => scrub.start_time = Some(time.and_utc().timestamp() as f64),
@@ -169,7 +189,11 @@ async fn fork_btrfs(cmd: Vec<String>) -> Result<Option<String>> {
         command_timeout,
         Command::new(&cmd[0])
             .args(&cmd[1..])
+            // Scrub times are printed in local time, without the zone
             .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            // Don't leave the command behind when the timeout drops it
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -192,9 +216,9 @@ async fn fork_btrfs(cmd: Vec<String>) -> Result<Option<String>> {
 }
 
 /// Run `btrfs <btrfs_args> <mountpoint>` for every mountpoint at once and
-/// return the output of those that worked.
+/// return the output of those that worked, and whether they all did.
 #[tracing::instrument]
-async fn run_for_mountpoints(mountpoints: &str, btrfs_args: &[&str]) -> Vec<String> {
+async fn run_for_mountpoints(mountpoints: &str, btrfs_args: &[&str]) -> (Vec<String>, bool) {
     let mut tasks = vec![];
     for mountpoint in mountpoints.split(',') {
         let mut cmd = vec!["/usr/bin/sudo".to_string(), "/usr/bin/btrfs".to_string()];
@@ -204,6 +228,7 @@ async fn run_for_mountpoints(mountpoints: &str, btrfs_args: &[&str]) -> Vec<Stri
         tasks.push(tokio::spawn(fork_btrfs(cmd)));
     }
 
+    let task_count = tasks.len();
     let mut outputs = vec![];
     for result in join_all(tasks).await {
         match result {
@@ -212,25 +237,34 @@ async fn run_for_mountpoints(mountpoints: &str, btrfs_args: &[&str]) -> Vec<Stri
             Err(e) => error!("Join error: {:?}", e),
         }
     }
-    outputs
+    let all_worked = outputs.len() == task_count;
+    (outputs, all_worked)
 }
 
 #[tracing::instrument]
 async fn get_btrfs_stats(mountpoints: &str) -> HashMap<DeviceStat, f64> {
-    run_for_mountpoints(mountpoints, &["device", "stats"])
-        .await
+    let (outputs, _) = run_for_mountpoints(mountpoints, &["device", "stats"]).await;
+    outputs
         .iter()
         .flat_map(|output| parse_btrfs_stats(output))
         .collect()
 }
 
+/// Scrub status per device, and whether every mountpoint could be read.
 #[tracing::instrument]
-async fn get_scrub_status(mountpoints: &str) -> HashMap<String, ScrubStatus> {
-    run_for_mountpoints(mountpoints, &["scrub", "status", "-R", "-d"])
-        .await
+async fn get_scrub_status(mountpoints: &str) -> (HashMap<String, ScrubStatus>, bool) {
+    let (outputs, all_worked) =
+        run_for_mountpoints(mountpoints, &["scrub", "status", "-R", "-d"]).await;
+    let scrubs = outputs
         .iter()
         .flat_map(|output| parse_scrub_status(output))
-        .collect()
+        .collect();
+    (scrubs, all_worked)
+}
+
+fn gauge_vec(name: &str, help: &str, labels: &[&str]) -> GaugeVec {
+    GaugeVec::new(Opts::new(name, help), labels)
+        .unwrap_or_else(|e| panic!("Bad gauge {name}: {e:?}"))
 }
 
 struct ScrubGauges {
@@ -242,59 +276,78 @@ struct ScrubGauges {
 }
 
 impl ScrubGauges {
-    fn register() -> Self {
+    /// Not registered, so tests can make as many as they like.
+    fn new() -> Self {
         Self {
-            status: register_gauge_vec!(
+            status: gauge_vec(
                 "btrfs_scrub_status",
                 "State of the last scrub: 1 for the current status, 0 for the others.",
-                &["device", "status"]
-            )
-            .expect("Failed to register btrfs_scrub_status gauge"),
-            start_time: register_gauge_vec!(
+                &["device", "status"],
+            ),
+            start_time: gauge_vec(
                 "btrfs_scrub_start_time_seconds",
                 "Unix time the last scrub started, or was last resumed.",
-                &["device"]
-            )
-            .expect("Failed to register btrfs_scrub_start_time_seconds gauge"),
-            duration: register_gauge_vec!(
+                &["device"],
+            ),
+            duration: gauge_vec(
                 "btrfs_scrub_duration_seconds",
                 "How long the last scrub ran, or has been running.",
-                &["device"]
-            )
-            .expect("Failed to register btrfs_scrub_duration_seconds gauge"),
-            bytes: register_gauge_vec!(
+                &["device"],
+            ),
+            bytes: gauge_vec(
                 "btrfs_scrub_bytes",
                 "Bytes read by the last scrub, by type (data, tree).",
-                &["device", "type"]
-            )
-            .expect("Failed to register btrfs_scrub_bytes gauge"),
-            errors: register_gauge_vec!(
+                &["device", "type"],
+            ),
+            errors: gauge_vec(
                 "btrfs_scrub_errors",
                 "Errors counted by the last scrub, by type (csum, read, uncorrectable, ...).",
-                &["device", "type"]
-            )
-            .expect("Failed to register btrfs_scrub_errors gauge"),
+                &["device", "type"],
+            ),
         }
     }
 
-    fn update(&self, scrubs: &HashMap<String, ScrubStatus>) {
-        // Start clean: "never" has no times or counters, and a device that is
-        // no longer mounted must not keep reporting its old values.
-        self.status.reset();
-        self.start_time.reset();
-        self.duration.reset();
-        self.bytes.reset();
-        self.errors.reset();
+    fn all(&self) -> [&GaugeVec; 5] {
+        [
+            &self.status,
+            &self.start_time,
+            &self.duration,
+            &self.bytes,
+            &self.errors,
+        ]
+    }
+
+    fn register(&self) {
+        for gauge in self.all() {
+            prometheus::register(Box::new(gauge.clone()))
+                .expect("Failed to register a scrub gauge");
+        }
+    }
+
+    /// `complete` is false when some mountpoint could not be read. The old
+    /// values are kept then, so a failed command doesn't look like an unmount.
+    fn update(&self, scrubs: &HashMap<String, ScrubStatus>, complete: bool) {
+        if complete {
+            // Drop devices that are no longer mounted
+            for gauge in self.all() {
+                gauge.reset();
+            }
+        }
 
         for (device, scrub) in scrubs {
             let device = device.as_str();
-            if !SCRUB_STATUSES.contains(&scrub.status.as_str()) {
+            if SCRUB_STATUSES.contains(&scrub.status.as_str()) {
+                for status in SCRUB_STATUSES {
+                    self.status
+                        .with_label_values(&[device, status])
+                        .set(f64::from(status == scrub.status));
+                }
+            } else {
+                // No series at all is better than five zeros
                 error!("{} scrub status {:?} not handled", device, scrub.status);
-            }
-            for status in SCRUB_STATUSES {
-                self.status
-                    .with_label_values(&[device, status])
-                    .set(f64::from(status == scrub.status));
+                for status in SCRUB_STATUSES {
+                    let _ = self.status.remove_label_values(&[device, status]);
+                }
             }
             if let Some(start_time) = scrub.start_time {
                 self.start_time.with_label_values(&[device]).set(start_time);
@@ -302,11 +355,14 @@ impl ScrubGauges {
             if let Some(duration) = scrub.duration {
                 self.duration.with_label_values(&[device]).set(duration);
             }
-            for (counter, value) in &scrub.counters {
-                if let Some(kind) = counter.strip_suffix("_bytes_scrubbed") {
-                    self.bytes.with_label_values(&[device, kind]).set(*value);
-                } else if let Some(kind) = counter.strip_suffix("_errors") {
-                    self.errors.with_label_values(&[device, kind]).set(*value);
+            for (gauge, kinds) in [
+                (&self.bytes, SCRUB_BYTES.as_slice()),
+                (&self.errors, SCRUB_ERRORS.as_slice()),
+            ] {
+                for (counter, kind) in kinds {
+                    if let Some(value) = scrub.counters.get(*counter) {
+                        gauge.with_label_values(&[device, kind]).set(*value);
+                    }
                 }
             }
         }
@@ -429,7 +485,8 @@ async fn main() -> Result<(), anyhow::Error> {
             &labels,
         ).expect("Failed to register btrfs_write_io_errs gauge");
 
-    let scrub_gauges = ScrubGauges::register();
+    let scrub_gauges = ScrubGauges::new();
+    scrub_gauges.register();
 
     // Note: wait_request() blocks until a request arrives, then returns a guard.
     // The guard is held across the await, but this is intentional - we need to hold the guard
@@ -438,12 +495,12 @@ async fn main() -> Result<(), anyhow::Error> {
         let guard = exporter.wait_request();
 
         // Collect stats on-demand after receiving the scrape request
-        let (stats_hash, scrubs) = tokio::join!(
+        let (stats_hash, (scrubs, scrubs_complete)) = tokio::join!(
             get_btrfs_stats(&args.mountpoints),
             get_scrub_status(&args.mountpoints)
         );
         debug!("Stats collected: {:?} {:?}", stats_hash, scrubs);
-        scrub_gauges.update(&scrubs);
+        scrub_gauges.update(&scrubs, scrubs_complete);
 
         // Update gauges with collected stats
         for (stat, err_count) in &stats_hash {
@@ -612,37 +669,89 @@ Status:           aborted
         assert!(scrubs["sda"].counters.is_empty());
     }
 
-    #[test]
-    fn test_scrub_gauges_follow_the_status() {
-        let gauges = ScrubGauges::register();
-        let mut scrubs = parse_scrub_status(
+    /// Number of series a gauge exports
+    fn series(gauge: &GaugeVec) -> usize {
+        use prometheus_exporter::prometheus::core::Collector;
+        gauge
+            .collect()
+            .iter()
+            .map(|family| family.get_metric().len())
+            .sum()
+    }
+
+    fn running_scrub() -> HashMap<String, ScrubStatus> {
+        parse_scrub_status(
             "Scrub device /dev/sda (id 1) status
 Scrub started:    Mon Dec 28 16:37:08 2026
 Status:           running
 Duration:         0:00:10
+\tdata_extents_scrubbed: 7
 \tdata_bytes_scrubbed: 4096
 \tcsum_errors: 3
+\tno_csum: 12
+\tcsum_discards: 1
+\tlast_physical: 129399521280
 ",
-        );
-        gauges.update(&scrubs);
+        )
+    }
+
+    #[test]
+    fn test_scrub_gauges_follow_the_status() {
+        let gauges = ScrubGauges::new();
+        let mut scrubs = running_scrub();
+        gauges.update(&scrubs, true);
         let status = |s: &str| gauges.status.with_label_values(&["sda", s]).get();
         assert_eq!(1.0, status("running"));
         assert_eq!(0.0, status("finished"));
         assert_eq!(3.0, gauges.errors.with_label_values(&["sda", "csum"]).get());
-        assert_eq!(
-            4096.0,
-            gauges.bytes.with_label_values(&["sda", "data"]).get()
-        );
+        let data = gauges.bytes.with_label_values(&["sda", "data"]).get();
+        assert_eq!(4096.0, data);
+        // Counters that are neither bytes nor errors are left out
+        assert_eq!(1, series(&gauges.bytes));
+        assert_eq!(1, series(&gauges.errors));
 
         scrubs.get_mut("sda").unwrap().status = "finished".to_string();
-        gauges.update(&scrubs);
+        gauges.update(&scrubs, true);
         assert_eq!(0.0, status("running"));
         assert_eq!(1.0, status("finished"));
+    }
 
-        // Device gone (unmounted): nothing stale is left behind
-        gauges.update(&HashMap::new());
-        use prometheus_exporter::prometheus::core::Collector;
-        assert!(gauges.status.collect()[0].get_metric().is_empty());
-        assert!(gauges.errors.collect()[0].get_metric().is_empty());
+    #[test]
+    fn test_failed_collection_keeps_values_but_unmount_drops_them() {
+        let gauges = ScrubGauges::new();
+        gauges.update(&running_scrub(), true);
+
+        gauges.update(&HashMap::new(), false);
+        assert_eq!(SCRUB_STATUSES.len(), series(&gauges.status));
+        assert_eq!(1, series(&gauges.start_time));
+
+        gauges.update(&HashMap::new(), true);
+        for gauge in gauges.all() {
+            assert_eq!(0, series(gauge));
+        }
+    }
+
+    #[test]
+    fn test_unknown_scrub_status_exports_no_status() {
+        let gauges = ScrubGauges::new();
+        let mut scrubs = running_scrub();
+        for status in ["paused", ""] {
+            // Both after a known status with a failed collection, and clean
+            for complete in [false, true] {
+                gauges.update(&running_scrub(), true);
+                scrubs.get_mut("sda").unwrap().status = status.to_string();
+                gauges.update(&scrubs, complete);
+                assert_eq!(0, series(&gauges.status));
+                assert_eq!(1, series(&gauges.errors));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_command_is_reported() {
+        let ok = fork_btrfs(vec!["/bin/true".to_string()]).await.unwrap();
+        assert_eq!(Some(String::new()), ok);
+        let failed = fork_btrfs(vec!["/bin/false".to_string()]).await.unwrap();
+        assert_eq!(None, failed);
     }
 }
